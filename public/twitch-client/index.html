@@ -77,15 +77,44 @@ h2{font-size:.7rem;color:#888;text-transform:uppercase;margin-bottom:4px;letter-
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var nc = $('nc'), na = $('na');
-  var player = null, curCh = null, fpsCount = 0, lastFps = 0, chans = JSON.parse(localStorage.getItem('tc') || '[]');
+  var player = null, curCh = null, fpsCount = 0, lastFps = 0, startToken = 0;
+  var chans = JSON.parse(localStorage.getItem('tc') || '[]');
+  chans = chans.filter(function (c) {
+    return typeof c === 'string' && /^[a-zA-Z0-9_]{3,25}$/.test(c) && c.indexOf('youtube') === -1 && c.indexOf('http') !== 0;
+  });
+  save();
 
   function save() { localStorage.setItem('tc', JSON.stringify(chans)); }
 
+  function parseChannel(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return { error: 'Enter a Twitch channel name' };
+    if (/youtube\.com|youtu\.be/i.test(s)) {
+      return { error: 'This client plays Twitch channels only. Enter a Twitch channel name.' };
+    }
+    var twitch = s.match(/twitch\.tv\/([a-zA-Z0-9_]+)/i);
+    if (twitch) return { channel: twitch[1].toLowerCase() };
+    if (/^https?:/i.test(s) || s.indexOf('/') !== -1 || s.indexOf('.') !== -1) {
+      return { error: 'Enter a Twitch channel name or a twitch.tv link' };
+    }
+    var nm = s.toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (!/^[a-z0-9_]{3,25}$/.test(nm)) return { error: 'Enter a valid Twitch channel name' };
+    return { channel: nm };
+  }
+
   function addCh(nm) {
-    nm = nm.trim().toLowerCase().replace(/[^a-zA-Z0-9_]/g, '');
-    if (!nm || chans.includes(nm)) return;
-    chans.push(nm);
+    var parsed = parseChannel(nm);
+    if (parsed.error) {
+      $('st').textContent = parsed.error;
+      return;
+    }
+    if (chans.includes(parsed.channel)) {
+      $('st').textContent = parsed.channel + ' is already in the list';
+      return;
+    }
+    chans.push(parsed.channel);
     save();
+    $('st').textContent = 'Added ' + parsed.channel;
     render();
   }
 
@@ -136,81 +165,103 @@ h2{font-size:.7rem;color:#888;text-transform:uppercase;margin-bottom:4px;letter-
   }
 
   // ===== MPEG1 Stream =====
+  function startVideo(ch, token) {
+    if (token !== startToken || curCh !== ch || player) return;
+    $('npTitle').textContent = 'Starting...';
+    var wsUrl = (window.location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + window.location.host + '/ws/mpeg1?channel=' + encodeURIComponent(ch) + '&quality=720';
+    player = new JSMpeg.Player(wsUrl, {
+      canvas: nc, audio: false, streaming: true, maxBufferSize: 1024 * 1024,
+      pauseWhenHidden: false, preserveDrawingBuffer: true,
+      onVideoDecode: function () {
+        if (!player || token !== startToken) return;
+        fpsCount++;
+        var now = Date.now();
+        if (now - lastFps >= 1000) {
+          $('npFps').textContent = fpsCount + ' FPS';
+          fpsCount = 0;
+          lastFps = now;
+          $('npTitle').textContent = 'Live';
+        }
+      }
+    });
+    setTimeout(function () {
+      if (token !== startToken || !player) return;
+      if ($('npTitle').textContent !== 'Live') $('npTitle').textContent = 'No video from this channel';
+    }, 15000);
+  }
+
   function stream(ch) {
-    stop();
+    stop(true);
+    var token = ++startToken;
     curCh = ch;
     $('playerBox').style.display = 'block';
     $('npCh').textContent = ch;
-    $('npTitle').textContent = '';
-
-    // Canvas
+    $('npTitle').textContent = 'Checking channel...';
+    $('npFps').textContent = '0 FPS';
     nc.width = 854;
     nc.height = 480;
 
-    // Audio
-    na.preload = 'none';
-    na.src = '/api/live-audio?channel=' + encodeURIComponent(ch) + '&_=' + Date.now();
-    na.load();
-    (function tp() { na.play().catch(function () { setTimeout(tp, 100); }); })();
-
-    // Compensate audio delay (~5s): skip ahead once audio plays
-    (function sync() {
-      if (!player || !curCh) return;
-      if (!na.paused && na.readyState >= 2 && na.currentTime < 3) { na.currentTime = Math.min(na.duration || 999, 6); }
-      setTimeout(sync, 2000);
-    })();
-
-    // MPEG1 via JSMpeg
-    fpsCount = 0;
-    lastFps = 0;
-    $('npFps').textContent = '0 FPS';
-    var wsUrl = (window.location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + window.location.host + '/ws/mpeg1?channel=' + encodeURIComponent(ch) + '&quality=720';
-    $('npTitle').textContent = 'Buffering audio...';
-
-    // Wait for audio to start, then launch video sync
-    var syncTimer = setInterval(function () {
-      if (na.readyState >= 2 && na.currentTime > 0) {
-        clearInterval(syncTimer);
-        $('npTitle').textContent = 'Starting...';
-        player = new JSMpeg.Player(wsUrl, {
-          canvas: nc, audio: false, streaming: true, maxBufferSize: 1024 * 1024,
-          pauseWhenHidden: false, preserveDrawingBuffer: true,
-          onVideoDecode: function (decoder) {
-            if (!player) return;
-            fpsCount++;
-            var now = Date.now();
-            if (now - lastFps >= 1000) {
-              $('npFps').textContent = fpsCount + ' FPS';
-              fpsCount = 0;
-              lastFps = now;
-              $('npTitle').textContent = 'Live';
-            }
-          }
-        });
+    var statusReq = new XMLHttpRequest();
+    statusReq.open('GET', '/api/twitch/status?channel=' + encodeURIComponent(ch), true);
+    statusReq.onload = function () {
+      if (token !== startToken) return;
+      var live = false;
+      try { live = !!JSON.parse(statusReq.responseText).live; } catch (e) {}
+      if (!live) {
+        $('npTitle').textContent = 'Channel is offline';
+        $('st').textContent = ch + ' is offline';
+        return;
       }
-    }, 200);
-    // Timeout: force start after 10s even without audio
-    setTimeout(function () {
-      if (!player) {
-        clearInterval(syncTimer);
-        $('npTitle').textContent = 'Forced start...';
-        try {
-          player = new JSMpeg.Player(wsUrl, { canvas: nc, audio: false, streaming: true, maxBufferSize: 1024 * 1024, pauseWhenHidden: false, preserveDrawingBuffer: true });
-        } catch (e) {}
-      }
-    }, 10000);
+      beginPlayback(ch, token);
+    };
+    statusReq.onerror = function () {
+      if (token !== startToken) return;
+      $('npTitle').textContent = 'Could not check channel';
+    };
+    statusReq.send();
   }
 
-  function stop() {
+  function beginPlayback(ch, token) {
+    fpsCount = 0;
+    lastFps = 0;
+    na.onerror = function () {
+      if (token !== startToken) return;
+      $('npTitle').textContent = 'Audio unavailable';
+      startVideo(ch, token);
+    };
+    na.onplaying = function () {
+      if (token !== startToken) return;
+      startVideo(ch, token);
+    };
+    na.preload = 'auto';
+    na.src = '/api/live-audio?channel=' + encodeURIComponent(ch) + '&_=' + Date.now();
+    na.load();
+    na.play().catch(function () {});
+    $('npTitle').textContent = 'Buffering audio...';
+
+    setTimeout(function () {
+      if (token !== startToken || player) return;
+      if (na.error) {
+        $('npTitle').textContent = 'Audio unavailable';
+      }
+      startVideo(ch, token);
+    }, 8000);
+  }
+
+  function stop(keepPlayerBox) {
+    startToken++;
     if (player) { try { player.destroy(); } catch (e) {} player = null; }
+    na.onplaying = null;
+    na.onerror = null;
     na.pause();
-    na.src = '';
+    na.removeAttribute('src');
+    na.load();
     curCh = null;
-    $('playerBox').style.display = 'none';
+    if (!keepPlayerBox) $('playerBox').style.display = 'none';
     render();
   }
 
-  $('npStop').onclick = stop;
+  $('npStop').onclick = function () { stop(); };
   $('btnSync').onclick = function () { try { na.currentTime = Math.min(na.currentTime + 2, na.duration || 999); } catch (e) {} };
   $('vol').oninput = function () { na.volume = this.value / 100; };
 

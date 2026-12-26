@@ -2,6 +2,24 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 
+function loadEnvFile(envPath) {
+  if (!fs.existsSync(envPath)) return;
+  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = val;
+  }
+}
+
+loadEnvFile(path.join(__dirname, '..', '.env'));
+
 const app = express();
 const PORT = process.env.PORT || 8742;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -51,62 +69,64 @@ app.get('/api/twitch/live', (req, res) => {
 // TWITCH: channel status (title, viewers)
 // ============================================================
 app.get('/api/twitch/status', (req, res) => {
-  const { execSync } = require('child_process');
+  const { execFile } = require('child_process');
   const channel = (req.query.channel || '').replace(/[^a-zA-Z0-9_]/g, '');
   if (!channel) return res.json({ error: 'Missing channel' });
-  try {
-    const out = execSync(
-      `${YT_DLP} --print "%(title)s|%(view_count)s" "https://www.twitch.tv/${channel}"`,
-      { timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] }
-    ).toString().trim();
-    const parts = out.split('|');
-    res.json({ live: true, channel, title: parts[0] || 'Live', viewers: parseInt(parts[1]) || 0 });
-  } catch (e) {
-    const stderr = e.stderr ? e.stderr.toString() : '';
-    if (stderr.includes('not currently live') || stderr.includes('offline')) {
-      res.json({ live: false, channel });
-    } else {
-      res.json({ live: false, channel, error: stderr.slice(0, 80) });
+  execFile(YT_DLP, [
+    '--no-update', '--print', '%(title)s|%(view_count)s', `https://www.twitch.tv/${channel}`,
+  ], { timeout: 15000 }, (err, stdout, stderr) => {
+    if (!err) {
+      const parts = String(stdout || '').trim().split('|');
+      return res.json({ live: true, channel, title: parts[0] || 'Live', viewers: parseInt(parts[1], 10) || 0 });
     }
-  }
+    const detail = String(stderr || err.message || '');
+    if (detail.includes('not currently live') || detail.includes('offline')) {
+      return res.json({ live: false, channel });
+    }
+    res.json({ live: false, channel, error: detail.slice(0, 80) });
+  });
 });
 
 // ============================================================
 // TWITCH: audio stream (MP3)
 // ============================================================
 app.get('/api/live-audio', (req, res) => {
-  const { spawn, execSync } = require('child_process');
+  const { spawn, execFile } = require('child_process');
   const channel = (req.query.channel || '').replace(/[^a-zA-Z0-9_]/g, '');
-  res.writeHead(200, {
-    'Content-Type': 'audio/mpeg',
-    'Cache-Control': 'no-cache, no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  try {
-    const streamUrl = execSync(
-      `${YT_DLP} -g --format "best[height<=720]" "https://www.twitch.tv/${channel}"`,
-      { timeout: 20000 }
-    ).toString().trim().split('\n')[0];
-    if (streamUrl && streamUrl.startsWith('http')) {
-      const ffmpeg = spawn('ffmpeg', [
-        '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
-        '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
-        '-i', streamUrl, '-vn',
-        '-fflags', 'nobuffer', '-flags', 'low_delay',
-        '-analyzeduration', '0', '-probesize', '32',
-        '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
-        '-f', 'mp3', '-',
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
-      ffmpeg.stdout.pipe(res);
-      ffmpeg.stderr.on('data', () => {});
-      ffmpeg.on('exit', () => { try { res.end(); } catch (e) {} });
-      req.on('close', () => ffmpeg.kill());
-    } else {
-      res.end();
+  if (!channel) return res.status(400).end();
+
+  let closed = false;
+  req.on('close', () => { closed = true; });
+
+  execFile(YT_DLP, [
+    '--no-update', '-g', '--format', 'best[height<=720]', `https://www.twitch.tv/${channel}`,
+  ], { timeout: 20000 }, (err, stdout) => {
+    if (closed) return;
+    const streamUrl = String(stdout || '').trim().split('\n')[0];
+    if (err || !streamUrl.startsWith('http')) {
+      return res.status(502).end();
     }
-  } catch (e) {
-    res.status(500).end();
-  }
+
+    res.writeHead(200, {
+      'Content-Type': 'audio/mpeg',
+      'Cache-Control': 'no-cache, no-store',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.flushHeaders();
+
+    const ffmpeg = spawn('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-i', streamUrl, '-vn',
+      '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
+      '-f', 'mp3', 'pipe:1',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    ffmpeg.stdout.pipe(res);
+    ffmpeg.stderr.on('data', () => {});
+    ffmpeg.on('error', () => { try { res.end(); } catch (e) {} });
+    ffmpeg.on('exit', () => { try { res.end(); } catch (e) {} });
+    req.on('close', () => { try { ffmpeg.kill('SIGKILL'); } catch (e) {} });
+  });
 });
 
 // ============================================================
@@ -260,40 +280,45 @@ wss.on('connection', (ws, req) => {
 });
 
 function streamMpeg1(ws, channelOrUrl, scale) {
-  const { spawn, exec } = require('child_process');
+  const { spawn, execFile } = require('child_process');
   scale = scale || '1280:720';
   var bitrate = scale.endsWith('480') ? '800k' : scale.endsWith('720') ? '1500k' : '2500k';
 
+  // JSMpeg writes every WebSocket message into the MPEG demuxer, so this
+  // socket must carry binary MPEG-TS only. Text status frames corrupt playback.
   var isDirect = channelOrUrl.startsWith('http');
   if (isDirect) {
     doStream(channelOrUrl);
   } else {
     var channel = channelOrUrl.replace(/[^a-zA-Z0-9_]/g, '');
-    ws.send(JSON.stringify({ type: 'status', message: 'Resolving ' + channel + '...' }));
-    var cmd = `${YT_DLP} --format "best[height<=720]" -g "https://www.twitch.tv/${channel}"`;
-    exec(cmd, { timeout: 20000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err || !stdout || !stdout.trim()) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Channel offline or not found' }));
+    if (!channel) {
+      ws.close();
+      return;
+    }
+    execFile(YT_DLP, [
+      '--no-update', '-g', '--format', 'best[height<=720]', `https://www.twitch.tv/${channel}`,
+    ], { timeout: 20000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      if (ws.readyState !== 1) return;
+      if (err || !stdout || !String(stdout).trim()) {
         ws.close();
         return;
       }
-      doStream(stdout.trim().split('\n')[0]);
+      doStream(String(stdout).trim().split('\n')[0]);
     });
   }
 
   function doStream(streamUrl) {
-    ws.send(JSON.stringify({ type: 'status', message: 'Starting MPEG1 stream...' }));
+    if (ws.readyState !== 1) return;
     try {
       const ffmpeg = spawn('ffmpeg', [
-        '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
-        '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
+        '-hide_banner', '-loglevel', 'error', '-nostdin',
         '-i', streamUrl, '-an',
         '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate,
         '-bf', '0',
         '-vf', 'fps=30,scale=' + scale,
         '-f', 'mpegts',
         '-muxdelay', '0.1', '-muxpreload', '0',
-        '-',
+        'pipe:1',
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
       ffmpeg.stdout.on('data', (chunk) => {
@@ -302,21 +327,17 @@ function streamMpeg1(ws, channelOrUrl, scale) {
 
       ffmpeg.stderr.on('data', () => {});
 
-      ffmpeg.on('close', (code) => {
-        if (code !== 0) {
-          try { ws.send(JSON.stringify({ type: 'status', message: 'Stream ended (code ' + code + ')' })); } catch (e) {}
-        }
+      ffmpeg.on('close', () => {
         try { ws.close(); } catch (e) {}
       });
-      ffmpeg.on('error', (e) => {
-        ws.send(JSON.stringify({ type: 'error', message: e.message.slice(0, 100) }));
+      ffmpeg.on('error', () => {
+        try { ws.close(); } catch (e) {}
       });
 
       ws.on('close', () => {
-        try { ffmpeg.kill(); } catch (e) {}
+        try { ffmpeg.kill('SIGKILL'); } catch (e) {}
       });
     } catch (e) {
-      ws.send(JSON.stringify({ type: 'error', message: e.message.slice(0, 100) }));
       ws.close();
     }
   }
